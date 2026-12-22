@@ -782,6 +782,54 @@ def test_aggancio_al_generatore():
     verifica("main.main e' importabile e chiamabile", callable(genera), genera)
 
 
+def test_titolo_rinominato_dopo():
+    """Una sessione rinominata DOPO il suo ultimo turno deve cambiare titolo
+    anche se il turno piu' recente e' di un'altra: altrimenti la ricerca per
+    titolo non la trova, e il costo di un gruppo risulta piu' basso del vero.
+
+    [EN] A session renamed AFTER its last turn must change title even if the
+    most recent turn belongs to another one: otherwise the search by title
+    does not find it, and a group's cost comes out lower than the truth."""
+    print("Titoli delle sessioni in cache:")
+    from generate_dashboard import sessions
+    tmp = tempfile.mkdtemp()
+    vecchi = config.PROJECTS_DIR, config.CACHE_FILE
+    vera = sessions.resolve_session_info
+    lette = []
+    try:
+        config.PROJECTS_DIR = tmp
+        config.CACHE_FILE = os.path.join(tmp, "cache.json")
+        os.makedirs(os.path.join(tmp, "prog"))
+        figlia = os.path.join(tmp, "prog", "figlia.jsonl")
+        with open(figlia, "w", encoding="utf-8") as f:
+            f.write(_entry(type="ai-title", aiTitle="Analisi"))
+            f.write(_entry(type="user", cwd="/a/prog"))
+        sessions.resolve_all_session_info(["figlia"], "figlia")
+
+        with open(figlia, "a", encoding="utf-8") as f:
+            f.write(_entry(type="custom-title", customTitle="#100 - Analisi"))
+        info = sessions.resolve_all_session_info(["figlia"], "madre")
+        verifica("la rinomina si vede anche se la sessione non e' la corrente",
+                 info["figlia"]["title"] == "#100 - Analisi", info)
+        verifica("il progetto resta quello", info["figlia"]["project"] == "prog", info)
+
+        def spia(sid, path=None):
+            lette.append(sid)
+            return vera(sid, path)
+        sessions.resolve_session_info = spia
+        sessions.resolve_all_session_info(["figlia"], "madre")
+        verifica("un transcript invariato non viene riletto", lette == [], lette)
+
+        os.remove(figlia)
+        info = sessions.resolve_all_session_info(["figlia"], "madre")
+        verifica("transcript cancellato: il titolo in cache si conserva",
+                 info["figlia"]["title"] == "#100 - Analisi", info)
+    finally:
+        sessions.resolve_session_info = vera
+        config.PROJECTS_DIR, config.CACHE_FILE = vecchi
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     print("Test del recupero retroattivo (backfill)\n")
     test_turni()
@@ -801,6 +849,7 @@ def main():
     test_niente_propagazione_allindietro()
     test_origine_non_si_ricicla()
     test_aggancio_al_generatore()
+    test_titolo_rinominato_dopo()
 
     falliti = [n for n, ok, _ in ESITI if not ok]
     print("")

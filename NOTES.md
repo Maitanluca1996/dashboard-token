@@ -16,7 +16,7 @@ Static HTML dashboard and hook suite for monitoring Claude Code token consumptio
 | **PostToolUse hook** | `~/.claude/hooks/log_operation.py` | Records individual tool operations |
 | **Turn log** | `~/.claude/logs/tokens.csv` | Historical records per conversation turn |
 | **Action log** | `~/.claude/logs/operations.csv` | Historical records per individual tool call |
-| **Session cache** | `~/.claude/logs/session_titles_cache.json` | On-disk cache of per-session titles and projects |
+| **Session cache** | `~/.claude/logs/session_titles_cache.json` | On-disk cache of per-session titles and projects, re-read when a transcript's modification time or size changes |
 | **Configuration** | `~/.claude/hooks/dashboard_config.json` | Optional overrides: output folder (`{"out_dir": "..."}`) and app logs (`{"app_log_dir": "..."}`) |
 | **Account labels** | `~/.claude/hooks/account_labels.json` | Optional UUID → human-readable label map |
 | **Account observations** | `~/.claude/logs/account_osservazioni.json` | Archive of direct account observations, per session (see §7) |
@@ -262,7 +262,7 @@ Dashboard HTML statica e suite di hook per il monitoraggio dei consumi di token 
 | **Hook PostToolUse** | `~/.claude/hooks/log_operation.py` | Registra le operazioni dei singoli tool |
 | **Log turni** | `~/.claude/logs/tokens.csv` | Record storici per turno di conversazione |
 | **Log azioni** | `~/.claude/logs/operations.csv` | Record storici per singola chiamata a tool |
-| **Cache sessioni** | `~/.claude/logs/session_titles_cache.json` | Cache su disco di titoli e progetti per sessione |
+| **Cache sessioni** | `~/.claude/logs/session_titles_cache.json` | Cache su disco di titoli e progetti per sessione, riletti quando cambia data di modifica o dimensione del transcript |
 | **Configurazione** | `~/.claude/hooks/dashboard_config.json` | Override opzionali: cartella di output (`{"out_dir": "..."}`) e log dell'app (`{"app_log_dir": "..."}`) |
 | **Etichette account** | `~/.claude/hooks/account_labels.json` | Mappa opzionale UUID → etichetta human-readable |
 | **Osservazioni account** | `~/.claude/logs/account_osservazioni.json` | Archivio delle osservazioni dirette dell'account, per sessione (vedi §7) |

@@ -13,7 +13,7 @@ Lines", diverso da un singolo file .json che contiene un solo oggetto
 grande). Rileggere un transcript intero ad ogni turno per TUTTE le sessioni
 passate sarebbe lento, quindi qui teniamo una "cache" -- un file piu'
 piccolo (session_titles_cache.json) con i risultati gia' calcolati, che
-aggiorniamo solo per la sessione corrente e per quelle mai viste prima.
+aggiorniamo solo per le sessioni il cui transcript e' cambiato.
 
 [EN] Readable title and project for each session, with an on-disk
 cache.
@@ -31,8 +31,7 @@ line is an independent JSON object (hence the ".jsonl" extension =
 Re-reading a whole transcript on every turn for ALL past sessions
 would be slow, so here we keep a "cache" -- a smaller file
 (session_titles_cache.json) with the already-computed results, which
-we update only for the current session and for those never seen
-before.
+we update only for the sessions whose transcript has changed.
 """
 import glob
 import json
@@ -162,7 +161,43 @@ def save_cache(cache):
         pass
 
 
-def resolve_session_info(session_id):
+def find_transcripts():
+    """Mappa {session_id: percorso del transcript}, con una sola scansione
+    delle cartelle invece di una ricerca per ogni sessione.
+
+    [EN] Map {session_id: transcript path}, with a single scan of the
+    folders instead of one search per session."""
+    found = {}
+    for path in glob.glob(os.path.join(config.PROJECTS_DIR, "*", "*.jsonl")):
+        found.setdefault(os.path.splitext(os.path.basename(path))[0], path)
+    return found
+
+
+def transcript_signature(path):
+    """"Impronta" del transcript: data di modifica e dimensione. Se e' uguale
+    a quella salvata in cache il file non e' cambiato, e non serve
+    rileggerlo. None se il file non c'e' o non e' leggibile.
+
+    E' una lista e non una tupla perche' passa dal JSON della cache, che le
+    tuple non le conosce: al ritorno il confronto fallirebbe sempre.
+
+    [EN] The transcript's "fingerprint": modification time and size. If it
+    equals the one saved in the cache the file has not changed, and there
+    is no need to re-read it. None if the file is missing or unreadable.
+
+    It is a list and not a tuple because it goes through the cache's JSON,
+    which knows no tuples: on the way back the comparison would always
+    fail."""
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_mtime_ns, st.st_size]
+
+
+def resolve_session_info(session_id, path=None):
     """Titolo leggibile + cartella di progetto (cwd), unica info di identita'
     per-sessione effettivamente disponibile in locale (l'account Claude
     attivo non viene salvato da nessuna parte per sessione).
@@ -170,25 +205,10 @@ def resolve_session_info(session_id):
     [EN] Readable title + project folder (cwd), the only per-session
     identity info actually available locally (the active Claude
     account is not saved anywhere on a per-session basis)."""
-    # glob.glob(pattern) cerca sul disco tutti i file/cartelle il cui nome
-    # combacia con un pattern che usa "*" come jolly (equivalente a quello
-    # che scriveresti in un terminale). Qui: "trova il file <session_id>.jsonl
-    # dentro una QUALSIASI sottocartella di PROJECTS_DIR" -- ogni progetto ha
-    # la sua sottocartella, e non sappiamo a priori in quale sia questa
-    # sessione, quindi il "*" al posto del nome cartella cerca in tutte.
-    # [EN] glob.glob(pattern) searches the disk for every file/folder
-    # whose name matches a pattern using "*" as a wildcard (equivalent
-    # to what you would type in a terminal). Here: "find the file
-    # <session_id>.jsonl inside ANY subfolder of PROJECTS_DIR" -- each
-    # project has its own subfolder, and we do not know beforehand
-    # which one this session is in, so the "*" in place of the folder
-    # name searches them all.
-    pattern = os.path.join(config.PROJECTS_DIR, "*", f"{session_id}.jsonl")
-    # lista di percorsi trovati (di solito 0 o 1)
-    # [EN] list of paths found (usually 0 or 1)
-    matches = glob.glob(pattern)
+    if path is None:
+        path = find_transcripts().get(session_id)
 
-    if not matches:
+    if not path:
         # Nessun transcript trovato per questa sessione (es. cancellato, o
         # sessione da una macchina diversa): titolo di ripiego che mostra
         # solo le prime 8 lettere dell'id, giusto per distinguerla nei filtri.
@@ -199,15 +219,17 @@ def resolve_session_info(session_id):
         return {"title": f"Sessione {session_id[:8]}", "project": None,
                 "v": INFO_VERSION}
 
-    # prendiamo il primo (e di norma unico) risultato
-    # [EN] take the first (and normally only) result
-    path = matches[0]
+    # L'impronta si prende PRIMA di leggere: se il file cresce durante la
+    # lettura, al giro dopo risultera' cambiato e verra' riletto.
+    # [EN] The fingerprint is taken BEFORE reading: if the file grows while
+    # being read, the next round will see it as changed and re-read it.
+    sig = transcript_signature(path)
     project_dir = os.path.basename(os.path.dirname(path))
     custom_title = None
     ai_title = None
     cwd_project = None
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             # Leggiamo il transcript riga per riga (ogni riga = un evento
             # della sessione, in ordine cronologico) cercando tre tipi di
             # informazione diversi, aggiornandoli man mano che li troviamo.
@@ -222,6 +244,16 @@ def resolve_session_info(session_id):
                 if not line:
                     # riga vuota, saltala
                     # [EN] empty line, skip it
+                    continue
+                if cwd_project is not None and '-title"' not in line:
+                    # Trovato il progetto interessano solo i titoli:
+                    # cercare un pezzo di testo costa molto meno che
+                    # interpretare il JSON di ogni riga, e i transcript
+                    # possono pesare decine di megabyte.
+                    # [EN] Once the project is found only titles matter:
+                    # looking for a piece of text costs far less than
+                    # parsing every line's JSON, and transcripts can weigh
+                    # tens of megabytes.
                     continue
                 try:
                     # trasforma il testo JSON della riga in un dict
@@ -272,19 +304,32 @@ def resolve_session_info(session_id):
     # chosen by the user, then the AI-generated one, finally a generic
     # title made of the project name plus the id's first 8 characters.
     title = custom_title or ai_title or f"{project_dir} · {session_id[:8]}"
-    return {"title": title, "project": cwd_project, "v": INFO_VERSION}
+    return {"title": title, "project": cwd_project, "v": INFO_VERSION, "sig": sig}
 
 
 def resolve_all_session_info(session_ids, most_recent_id):
     """Risolve titolo+progetto per una lista di sessioni, usando la cache su
-    disco per evitare di rileggere i transcript delle sessioni gia' concluse
-    ad ogni turno (rilegge solo quelle nuove o quella corrente).
+    disco per evitare di rileggere ad ogni turno i transcript che non sono
+    cambiati.
+
+    A dire se un transcript e' cambiato e' la sua impronta, non il fatto che
+    la sessione sia quella corrente: una sessione si puo' rinominare anche
+    DOPO il suo ultimo turno (o puo' farlo un'orchestratrice che ne guida
+    molte in parallelo), e guardando solo la corrente il titolo restava
+    quello vecchio per sempre -- con la sessione introvabile nei filtri.
 
     [EN] Resolves title+project for a list of sessions, using the
-    on-disk cache to avoid re-reading the transcripts of the
-    already-finished sessions on every turn (it re-reads only the new
-    ones and the current one)."""
+    on-disk cache to avoid re-reading on every turn the transcripts that
+    have not changed.
+
+    What tells whether a transcript has changed is its fingerprint, not
+    the session being the current one: a session can be renamed even
+    AFTER its last turn (or by an orchestrator driving many of them in
+    parallel), and by looking at the current one only the title stayed
+    the old one forever -- with the session impossible to find in the
+    filters."""
     cache = load_cache()
+    transcripts = find_transcripts()
     # dizionario che stiamo per riempire:
     # {session_id: {"title": ..., "project": ...}}
     # [EN] dictionary we are about to fill:
@@ -295,6 +340,8 @@ def resolve_all_session_info(session_ids, most_recent_id):
         # None se sid non e' ancora in cache
         # [EN] None if sid is not in the cache yet
         cached = cache.get(sid)
+        path = transcripts.get(sid)
+        sig = transcript_signature(path)
 
         # Le voci di cache vecchie (pre-'progetto') sono stringhe semplici, e
         # quelle scritte prima di un cambio nel calcolo del progetto portano
@@ -336,8 +383,17 @@ def resolve_all_session_info(session_ids, most_recent_id):
             # [EN] entry computed with an earlier version of the rules
             # (e.g. when worktrees counted as projects of their own)
             or cached.get("v") != INFO_VERSION
+            # il transcript e' cambiato da quando la voce e' stata scritta
+            # (o la voce e' di prima che si salvasse l'impronta). Se il
+            # transcript non c'e' piu', sig e' None e si tiene la cache:
+            # e' l'unico posto in cui quel titolo esiste ancora.
+            # [EN] the transcript has changed since the entry was written
+            # (or the entry predates the fingerprint). If the transcript is
+            # gone, sig is None and the cache is kept: it is the only place
+            # where that title still exists.
+            or (sig is not None and cached.get("sig") != sig)
         )
-        info[sid] = resolve_session_info(sid) if needs_resolve else cached
+        info[sid] = resolve_session_info(sid, path) if needs_resolve else cached
 
     # dict.update(altro_dict) copia dentro "cache" tutte le chiavi/valori di
     # "info", sovrascrivendo quelle gia' presenti -- cosi' la cache su disco
