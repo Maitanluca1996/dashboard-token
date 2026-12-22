@@ -32,7 +32,9 @@ and the transcripts are fake, written to measure for the case under test.
 """
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -852,6 +854,45 @@ def test_titolo_rinominato_dopo():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_ricerca_nel_titolo():
+    """La ricerca della pagina deve trovare i turni anche dal titolo della
+    sessione. La funzione si estrae dal template ed e' eseguita con node; se
+    node non c'e' il controllo si salta, dicendolo.
+
+    [EN] The page search must also find turns by session title. The function
+    is extracted from the template and run with node; if node is missing the
+    check is skipped, saying so."""
+    print("Ricerca nella pagina:")
+    node = shutil.which("node")
+    if not node:
+        print("  SALTATO: node non disponibile")
+        return
+    from generate_dashboard import templating
+    trovata = re.search(r"  function filterBySearch\(.*?\n  }",
+                        templating.load_template("dashboard.html"), re.S)
+    verifica("filterBySearch e' nel template", trovata is not None)
+    if trovata is None:
+        return
+    js = """var titleById = {a: '#100 - Analisi', b: 'Altro'};
+    var turni = [{sid: 'a', sum: 'procedi'}, {sid: 'b', sum: 'vedi 100'},
+                 {sid: 'b', sum: 'ciao'}, {sid: 'c', sum: null}];
+    %s
+    console.log(JSON.stringify(['100', '#100 - ANALISI', 'ciao', ' ', 'zzz']
+      .map(function (q) {
+        return filterBySearch(turni, q).map(function (t) { return turni.indexOf(t); });
+      })));""" % trovata.group(0)
+    esito = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+    verifica("node esegue la funzione", esito.returncode == 0, esito.stderr)
+    if esito.returncode:
+        return
+    titolo_o_testo, maiuscole, testo, vuota, niente = json.loads(esito.stdout)
+    verifica("trova sia dal titolo sia dal testo", titolo_o_testo == [0, 1], titolo_o_testo)
+    verifica("maiuscole e minuscole non contano", maiuscole == [0], maiuscole)
+    verifica("il solo testo continua a bastare", testo == [2], testo)
+    verifica("ricerca vuota: restano tutti", vuota == [0, 1, 2, 3], vuota)
+    verifica("nessuna corrispondenza: nessun turno", niente == [], niente)
+
+
 def main():
     print("Test del recupero retroattivo (backfill)\n")
     test_turni()
@@ -872,6 +913,7 @@ def main():
     test_origine_non_si_ricicla()
     test_aggancio_al_generatore()
     test_titolo_rinominato_dopo()
+    test_ricerca_nel_titolo()
 
     falliti = [n for n, ok, _ in ESITI if not ok]
     print("")

@@ -146,8 +146,8 @@ UI = {
         # texts live in UI["period"] (period.block and friends).
         "periodBlock": "Finestre 5h:",
         "model": "Modello:",
-        "search": "Cerca nella richiesta:",
-        "searchPlaceholder": "Testo della richiesta…",
+        "search": "Cerca in titolo e richiesta:",
+        "searchPlaceholder": "Titolo o richiesta…",
         "searchClear": "Cancella la ricerca",
         # Il numero fa parte del testo perche' fa parte della
         # grammatica: "1 escluso" e "3 esclusi" non si compongono

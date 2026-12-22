@@ -2441,12 +2441,12 @@ __SITE_HEADER__
     </div>
     <div class="filter-item" id="fi-search">
       <label for="search-filter" class="filter-head filter-head-static">
-        <span class="filter-head-label" data-i18n="filters.search">Cerca nella richiesta:</span>
+        <span class="filter-head-label" data-i18n="filters.search">Cerca in titolo e richiesta:</span>
       </label>
       <div class="filter-body"><div>
         <div class="search-box">
           <input type="search" id="search-filter" class="search-input"
-                 data-i18n-placeholder="filters.searchPlaceholder" placeholder="Testo della richiesta&hellip;"
+                 data-i18n-placeholder="filters.searchPlaceholder" placeholder="Titolo o richiesta&hellip;"
                  autocomplete="off" spellcheck="false">
           <button type="button" class="search-clear" id="search-clear" hidden data-i18n-aria-label="filters.searchClear" aria-label="Cancella la ricerca">&times;</button>
         </div>
@@ -7587,11 +7587,18 @@ __I18N_APPLY__
     return list.filter(function (r) { return (r.model || DEFAULT_MODEL_KEY) === model; });
   }
 
+  // Cerca nel testo della richiesta e nel titolo della sessione: solo nel
+  // testo, un gruppo riconoscibile dal titolo usciva con pochi turni e un
+  // costo parziale, senza niente che lo segnalasse.
+  // [EN] Searches the request text and the session title: with the text
+  // alone, a group recognizable by title came out with few turns and a
+  // partial cost, with nothing to flag it.
   function filterBySearch(list, query) {
     var q = String(query || '').trim().toLowerCase();
     if (!q) return list;
     return list.filter(function (r) {
-      return String(r.sum || '').toLowerCase().indexOf(q) !== -1;
+      return String(r.sum || '').toLowerCase().indexOf(q) !== -1 ||
+        String(titleById[r.sid] || '').toLowerCase().indexOf(q) !== -1;
     });
   }
 
