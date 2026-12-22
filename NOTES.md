@@ -16,6 +16,7 @@ Static HTML dashboard and hook suite for monitoring Claude Code token consumptio
 | **PostToolUse hook** | `~/.claude/hooks/log_operation.py` | Records individual tool operations |
 | **Turn log** | `~/.claude/logs/tokens.csv` | Historical records per conversation turn |
 | **Action log** | `~/.claude/logs/operations.csv` | Historical records per individual tool call |
+| **Session state** | `~/.claude/logs/session_state/<session_id>.json` | Last cumulative total seen for each session, from which the next turn is computed (see §6) |
 | **Session cache** | `~/.claude/logs/session_titles_cache.json` | On-disk cache of per-session titles and projects |
 | **Configuration** | `~/.claude/hooks/dashboard_config.json` | Optional overrides: output folder (`{"out_dir": "..."}`) and app logs (`{"app_log_dir": "..."}`) |
 | **Account labels** | `~/.claude/hooks/account_labels.json` | Optional UUID → human-readable label map |
@@ -166,6 +167,11 @@ The `installer/` folder contains the package for deploying the dashboard on Wind
 3. **Dependency-free time computation**: `timeutils.py` implements the algorithmic computation of the Italian time zone and the daylight saving transition (EU rules) to guarantee cross-platform compatibility without external packages such as `tzdata`.
 4. **`<select>` DOM manipulation**: the hidden dropdowns are emptied by resetting `select.options.length = 0` to guarantee correct synchronization of the element collection.
 5. **Data ordering**: sessions are sorted in reverse chronological order on the Python side before being passed to the template.
+6. **Parallel sessions**: every turn launches its own `log_tokens.py` process, so with several sessions open two `Stop` hooks can run at the same instant.
+   - **State**: one file per session in `session_state/`, written with a temporary file + `os.replace`. Previously all the sessions shared `session_cumulative_state.json`, rewritten in full without a lock: hooks erased each other's baseline, or read a half-written file and reset everyone's, and tokens already in `tokens.csv` were counted again. The old file is now only read, as a fallback for sessions that do not have their own file yet; it is never written or deleted.
+   - **`tokens.csv`**: the only file the sessions still have to write together. Header and row are written while holding a lock on `tokens.csv.lock` (`msvcrt` on Windows, `fcntl` elsewhere), released by the operating system even if the process dies. After 5 seconds without obtaining it the row is written anyway.
+   - **Already recorded rows** are not corrected by the upgrade: `dashboard-token backfill` rebuilds them for the sessions whose transcript still exists.
+   - **Test**: `packaging/test_log_tokens.py` launches real parallel hooks on a temporary HOME.
 
 ---
 
@@ -177,7 +183,7 @@ The hooks only observe what happens **after** installation. The `backfill.py` mo
 | Case | Symptom | Remedy |
 |---|---|---|
 | Session never seen by the hooks | No rows in the CSVs | Full reconstruction from scratch |
-| Session straddling the installation | At the first `Stop` hook, `session_cumulative_state.json` had no prior state, so `compute_turn_delta()` computed the delta starting from zero: **all** of the history ended up in **a single row** dated at installation time. Correct totals, flattened chronology | The row is replaced by the real turns, each with its own date |
+| Session straddling the installation | At the first `Stop` hook, the state file had no prior state, so `compute_turn_delta()` computed the delta starting from zero: **all** of the history ended up in **a single row** dated at installation time. Correct totals, flattened chronology | The row is replaced by the real turns, each with its own date |
 
 #### Reconstruction criteria
 - **Turns** (`rebuild_turns`): the turn boundary is the `queue-operation`/`enqueue` entry, the same source used by `extract_summary()` in the hooks — the `summary` field therefore comes out identical to what the hook would have written. Consumption is summed deduplicating by `message.id`, exactly like `sum_transcript_usage()`, because an API call's `usage` is repeated on every block of the message. Timestamp = last response of the turn; model = last non-`<synthetic>`; zero-token turns produce no row.
@@ -262,6 +268,7 @@ Dashboard HTML statica e suite di hook per il monitoraggio dei consumi di token 
 | **Hook PostToolUse** | `~/.claude/hooks/log_operation.py` | Registra le operazioni dei singoli tool |
 | **Log turni** | `~/.claude/logs/tokens.csv` | Record storici per turno di conversazione |
 | **Log azioni** | `~/.claude/logs/operations.csv` | Record storici per singola chiamata a tool |
+| **Stato sessioni** | `~/.claude/logs/session_state/<session_id>.json` | Ultimo totale cumulativo visto per ogni sessione, da cui si calcola il turno successivo (vedi §6) |
 | **Cache sessioni** | `~/.claude/logs/session_titles_cache.json` | Cache su disco di titoli e progetti per sessione |
 | **Configurazione** | `~/.claude/hooks/dashboard_config.json` | Override opzionali: cartella di output (`{"out_dir": "..."}`) e log dell'app (`{"app_log_dir": "..."}`) |
 | **Etichette account** | `~/.claude/hooks/account_labels.json` | Mappa opzionale UUID → etichetta human-readable |
@@ -412,6 +419,11 @@ La cartella `installer/` contiene il pacchetto per distribuire la dashboard su a
 3. **Calcolo Orario Senza Dipendenze**: `timeutils.py` implementa il calcolo algoritmico del fuso orario italiano e del cambio ora legale (direttive UE) per garantire compatibilità multipiattaforma senza dipendenze da pacchetti esterni come `tzdata`.
 4. **Manipolazione DOM `<select>`**: Lo svuotamento dei dropdown nascosti avviene reimpostando `select.options.length = 0` per garantire la corretta sincronizzazione della collection degli elementi.
 5. **Ordinamento Dati**: Le sessioni vengono ordinate cronologicamente in modo decrescente lato Python prima di essere passate al template.
+6. **Sessioni parallele**: ogni turno lancia un proprio processo `log_tokens.py`, quindi con più sessioni aperte due hook `Stop` possono girare nello stesso istante.
+   - **Stato**: un file per sessione in `session_state/`, scritto con file temporaneo + `os.replace`. Prima tutte le sessioni condividevano `session_cumulative_state.json`, riscritto per intero senza blocco: gli hook si cancellavano la base a vicenda, oppure leggevano un file scritto a metà e azzeravano quella di tutti, e token già presenti in `tokens.csv` venivano ricontati. Il vecchio file ora viene solo letto, come ripiego per le sessioni che non hanno ancora il proprio; non viene mai scritto né cancellato.
+   - **`tokens.csv`**: l'unico file che le sessioni devono ancora scrivere insieme. Intestazione e riga si scrivono tenendo un blocco su `tokens.csv.lock` (`msvcrt` su Windows, `fcntl` altrove), che il sistema operativo rilascia anche se il processo muore. Dopo 5 secondi senza ottenerlo la riga viene scritta comunque.
+   - **Le righe già registrate** non vengono corrette dall'aggiornamento: `dashboard-token backfill` le ricostruisce per le sessioni di cui esiste ancora il transcript.
+   - **Test**: `packaging/test_log_tokens.py` lancia hook paralleli veri su una HOME temporanea.
 
 ---
 
@@ -423,7 +435,7 @@ Gli hook osservano solo ciò che accade **dopo** l'installazione. Il modulo `bac
 | Caso | Sintomo | Rimedio |
 |---|---|---|
 | Sessione mai vista dagli hook | Nessuna riga nei CSV | Ricostruzione completa da zero |
-| Sessione a cavallo dell'installazione | Al primo hook `Stop` `session_cumulative_state.json` non aveva stato precedente, quindi `compute_turn_delta()` ha calcolato il delta partendo da zero: **tutto** il pregresso è finito in **una sola riga** datata al momento dell'installazione. Totali corretti, cronologia schiacciata | La riga viene sostituita dai turni reali, ognuno con la propria data |
+| Sessione a cavallo dell'installazione | Al primo hook `Stop` il file di stato non aveva un cumulativo precedente, quindi `compute_turn_delta()` ha calcolato il delta partendo da zero: **tutto** il pregresso è finito in **una sola riga** datata al momento dell'installazione. Totali corretti, cronologia schiacciata | La riga viene sostituita dai turni reali, ognuno con la propria data |
 
 #### Criteri di ricostruzione
 - **Turni** (`rebuild_turns`): il confine di turno è l'entry `queue-operation`/`enqueue`, la stessa fonte usata da `extract_summary()` negli hook — il campo `summary` risulta quindi identico a quello che avrebbe scritto l'hook. I consumi si sommano deduplicando per `message.id`, esattamente come `sum_transcript_usage()`, perché lo `usage` di una chiamata API viene ripetuto su ogni blocco del messaggio. Timestamp = ultima risposta del turno; modello = ultimo non-`<synthetic>`; i turni a zero token non producono riga.

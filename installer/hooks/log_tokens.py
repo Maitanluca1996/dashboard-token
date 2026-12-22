@@ -33,11 +33,24 @@ last turn, and appends them as a new row to a CSV file that acts as a
 """
 import csv
 import glob
+import hashlib
 import json
 import os
 import re
 import sys
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
+
+# Il blocco dei file fra processi non ha un'interfaccia comune nella libreria
+# standard: msvcrt esiste solo su Windows, fcntl solo su macOS e Linux.
+# [EN] Locking files between processes has no common interface in the standard
+# [EN] library: msvcrt exists only on Windows, fcntl only on macOS and Linux.
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+    import fcntl
 
 # --- Percorsi usati da questo script (calcolati una sola volta all'avvio) --
 # [EN] --- Paths used by this script (computed only once at startup) ---
@@ -47,7 +60,24 @@ HOME = os.path.expanduser("~")
 HOOKS_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HOME, ".claude", "logs")
 LOG_FILE = os.path.join(LOG_DIR, "tokens.csv")
-STATE_FILE = os.path.join(LOG_DIR, "session_cumulative_state.json")
+# Un file di stato per sessione: vedi compute_turn_delta() per il perche'.
+# [EN] One state file per session: see compute_turn_delta() for the reason.
+STATE_DIR = os.path.join(LOG_DIR, "session_state")
+# Il vecchio file unico, con le basi di tutte le sessioni insieme. Non viene
+# piu' scritto: si legge soltanto, per non ricontare da zero le sessioni gia'
+# avviate quando si aggiorna da una versione precedente.
+# [EN] The old single file, with the baselines of all the sessions together.
+# [EN] It is no longer written: it is only read, so that sessions already
+# [EN] under way are not recounted from zero when upgrading from an earlier
+# [EN] version.
+LEGACY_STATE_FILE = os.path.join(LOG_DIR, "session_cumulative_state.json")
+# Quanto aspettare al massimo il proprio turno per scrivere in tokens.csv.
+# Chi tiene il blocco lo fa per pochi millisecondi, e l'hook ha 15 secondi in
+# tutto prima che Claude Code lo interrompa.
+# [EN] How long to wait at most for one's turn to write to tokens.csv.
+# [EN] Whoever holds the lock does so for a few milliseconds, and the hook has
+# [EN] 15 seconds overall before Claude Code interrupts it.
+LOCK_TIMEOUT = 5.0
 LABELS_FILE = os.path.join(HOOKS_DIR, "account_labels.json")
 # Configurazione di Claude Code stesso: da qui si ricava l'account loggato
 # (vedi account_uuid_candidates() per il perche' e' la fonte primaria).
@@ -252,6 +282,86 @@ def sum_transcript_usage(transcript_path):
     return tuple(totali)
 
 
+def _state_path(session_id):
+    """Il file di stato di una sessione.
+
+    L'id e' normalmente un UUID e fa da nome cosi' com'e'. Se contenesse
+    altro (il ripiego "?" di main(), o una barra) non sarebbe un nome di file
+    valido o sicuro ovunque: in quel caso si usa la sua impronta.
+
+    [EN] The state file of a session.
+
+    The id is normally a UUID and serves as the name as is. If it contained
+    anything else (main()'s "?" fallback, or a slash) it would not be a valid
+    or safe file name everywhere: in that case its hash is used.
+    """
+    nome = str(session_id)
+    if not re.match(r"[A-Za-z0-9_-]{1,100}\Z", nome):
+        nome = hashlib.sha256(nome.encode("utf-8", "replace")).hexdigest()
+    return os.path.join(STATE_DIR, nome + ".json")
+
+
+def _load_state(session_id):
+    """L'ultimo cumulativo salvato per la sessione, o {} se non ce n'e'.
+
+    [EN] The last cumulative saved for the session, or {} if there is none.
+    """
+    prev = _read_json(_state_path(session_id))
+    if isinstance(prev, dict) and prev:
+        return prev
+    # Nessun file proprio: la sessione e' nuova, oppure e' stata avviata con
+    # una versione che teneva tutto nel file unico.
+    # [EN] No file of its own: the session is new, or it was started with a
+    # [EN] version that kept everything in the single file.
+    vecchio = _read_json(LEGACY_STATE_FILE)
+    prev = vecchio.get(session_id) if isinstance(vecchio, dict) else None
+    return prev if isinstance(prev, dict) else {}
+
+
+def _save_state(session_id, stato):
+    """Salva il cumulativo della sessione in modo atomico: file temporaneo,
+    poi os.replace(). Chi legge trova il contenuto vecchio o quello nuovo,
+    mai uno scritto a meta'.
+
+    [EN] Saves the session's cumulative atomically: temporary file, then
+    os.replace(). Whoever reads finds the old content or the new one, never
+    a half-written one.
+    """
+    path = _state_path(session_id)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    # Il pid nel nome: due processi non devono condividere il temporaneo.
+    # [EN] The pid in the name: two processes must not share the temporary.
+    tmp = "{}.{}.tmp".format(path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(stato, f)
+        for tentativo in range(10):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                # Solo Windows: la sostituzione e' negata finche' qualcuno
+                # (tipicamente l'antivirus) tiene aperto il file. Dura poco.
+                # [EN] Windows only: the replacement is denied as long as
+                # [EN] someone (typically the antivirus) keeps the file open.
+                # [EN] It does not last long.
+                if tentativo == 9:
+                    raise
+                time.sleep(0.05)
+    except OSError:
+        # Si rinuncia PRIMA di scrivere la riga nel CSV, di proposito: la
+        # base resta quella vecchia e il prossimo turno comprendera' anche
+        # questo consumo. Scrivere la riga lo conterebbe invece due volte.
+        # [EN] We give up BEFORE writing the row to the CSV, on purpose: the
+        # [EN] baseline stays the old one and the next turn will include this
+        # [EN] consumption too. Writing the row would count it twice instead.
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def compute_turn_delta(session_id, cumulative):
     """Trasforma i totali cumulativi (dall'inizio sessione) nel consumo del
     SOLO turno appena concluso, confrontandoli con l'ultimo valore
@@ -267,24 +377,26 @@ def compute_turn_delta(session_id, cumulative):
     # [EN] the consumption of ONLY the turn just ended.
     input_tok, output_tok, cache_write_tok, cache_read_tok, cw_1h_tok = cumulative
 
-    # STATE_FILE tiene, per ogni sessione ancora aperta, l'ultimo totale
-    # cumulativo visto: serve da "memoria" tra un turno e l'altro (ogni
-    # esecuzione di questo script parte da zero, non ha altro modo di
-    # ricordare cosa era gia' stato contato prima).
-    # [EN] STATE_FILE keeps, for each still-open session, the last cumulative
-    # [EN] total seen: it acts as "memory" between one turn and the next
-    # [EN] (each run of this script starts from zero, it has no other way to
-    # [EN] remember what had already been counted before).
-    try:
-        with open(STATE_FILE, encoding="utf-8") as sf:
-            state = json.load(sf)
-    except (OSError, json.JSONDecodeError):
-        # primo turno in assoluto, o file corrotto: si riparte da vuoto
-        # [EN] very first turn ever, or corrupted file: start over from empty
-        state = {}
-
-    prev = state.get(session_id, {"input": 0, "output": 0, "cache_write": 0,
-                                  "cache_read": 0, "cache_write_1h": 0})
+    # Il file di stato tiene l'ultimo totale cumulativo visto: serve da
+    # "memoria" tra un turno e l'altro (ogni esecuzione di questo script
+    # parte da zero, non ha altro modo di ricordare cosa era gia' stato
+    # contato prima).
+    # Ce n'e' uno per sessione, non uno per tutte: con piu' sessioni aperte
+    # due hook possono scattare insieme, e riscrivendo lo stesso file l'uno
+    # cancellerebbe la base appena salvata dall'altro (o ne leggerebbe una
+    # scritta a meta'), facendo ricontare token gia' registrati. Con file
+    # separati le sessioni non hanno nulla in comune da contendersi.
+    # [EN] The state file keeps the last cumulative total seen: it acts as
+    # [EN] "memory" between one turn and the next (each run of this script
+    # [EN] starts from zero, it has no other way to remember what had already
+    # [EN] been counted before).
+    # [EN] There is one per session, not one for all: with several sessions
+    # [EN] open two hooks can fire together, and by rewriting the same file
+    # [EN] one would erase the baseline the other had just saved (or read a
+    # [EN] half-written one), causing already recorded tokens to be counted
+    # [EN] again. With separate files the sessions have nothing in common to
+    # [EN] fight over.
+    prev = _load_state(session_id)
 
     # "max(0, nuovo - vecchio)" calcola la differenza, ma non lascia mai
     # scendere sotto zero: protezione contro casi limite in cui il
@@ -310,14 +422,11 @@ def compute_turn_delta(session_id, cumulative):
     # [EN] We immediately update the saved state with the new cumulative
     # [EN] totals, so the next turn of the same session will compute the
     # [EN] correct delta relative to THIS moment.
-    state[session_id] = {
+    _save_state(session_id, {
         "input": input_tok, "output": output_tok,
         "cache_write": cache_write_tok, "cache_read": cache_read_tok,
         "cache_write_1h": cw_1h_tok,
-    }
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as sf:
-        json.dump(state, sf)
+    })
 
     return delta
 
@@ -326,14 +435,16 @@ def _read_json(path):
     """Legge un file JSON e restituisce il dizionario, o {} se il file non
     c'e' / non e' leggibile / non e' JSON valido.
 
-    Serve perche' tutte le fonti da cui proviamo a ricavare l'account sono
-    OPZIONALI: nessuna di loro deve poter far fallire l'hook.
+    Serve perche' i file che leggiamo cosi' (lo stato della sessione, le
+    fonti da cui proviamo a ricavare l'account) sono tutti OPZIONALI: nessuno
+    di loro deve poter far fallire l'hook.
 
     [EN] Reads a JSON file and returns the dictionary, or {} if the file is
     missing / not readable / not valid JSON.
 
-    Needed because all the sources we try to derive the account from are
-    OPTIONAL: none of them may be allowed to make the hook fail.
+    Needed because the files we read this way (the session state, the sources
+    we try to derive the account from) are all OPTIONAL: none of them may be
+    allowed to make the hook fail.
     """
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -596,38 +707,105 @@ def _colonne_esistenti():
     return len(next(csv.reader([intestazione])))
 
 
+@contextmanager
+def _csv_lock():
+    """Fa entrare un solo processo alla volta nel blocco "with".
+
+    tokens.csv e' l'unico file che tutte le sessioni devono scrivere insieme.
+    Senza blocco, due hook al primo turno in assoluto possono scrivere
+    l'intestazione entrambi, o la riga prima dell'intestazione; e su Windows
+    l'apertura in "a" si sposta in fondo e poi scrive, in due passi: due
+    processi possono finire sullo stesso punto e coprirsi a vicenda.
+
+    Si blocca un file a parte e non il CSV, che il backfill sostituisce per
+    intero. Il sistema operativo toglie il blocco da solo quando il processo
+    finisce, anche se muore: nessun blocco puo' restare orfano.
+
+    Se il blocco non si ottiene (tempo scaduto, o disco di rete che non lo
+    supporta) si prosegue comunque: una corsa improbabile e' meglio di una
+    riga persa di sicuro.
+
+    [EN] Lets only one process at a time into the "with" block.
+
+    tokens.csv is the only file all the sessions must write together. Without
+    a lock, two hooks on the very first turn ever can both write the header,
+    or the row before the header; and on Windows opening in "a" moves to the
+    end and then writes, in two steps: two processes can land on the same
+    spot and overwrite each other.
+
+    A separate file is locked and not the CSV, which the backfill replaces
+    wholesale. The operating system removes the lock by itself when the
+    process ends, even if it dies: no lock can be left orphaned.
+
+    If the lock cannot be obtained (time out, or a network disk that does not
+    support it) we go ahead anyway: an unlikely race is better than a row
+    lost for sure.
+    """
+    fd = None
+    try:
+        fd = os.open(LOG_FILE + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        scadenza = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                if msvcrt:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError):
+                # occupato da un altro hook: si riprova fra un attimo
+                # [EN] held by another hook: try again in a moment
+                if time.monotonic() >= scadenza:
+                    break
+                time.sleep(0.01)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fd is not None:
+            # chiudere il file rilascia anche il blocco
+            # [EN] closing the file releases the lock too
+            os.close(fd)
+
+
 def append_csv_row(row):
     """Aggiunge una riga in fondo a tokens.csv, scrivendo prima
-    l'intestazione se il file non esiste ancora.
+    l'intestazione se il file non esiste ancora (o e' vuoto).
 
     [EN] Appends a row at the end of tokens.csv, writing the header first
-    if the file does not exist yet.
+    if the file does not exist yet (or is empty).
     """
-    write_header = not os.path.exists(LOG_FILE)
-    if not write_header:
-        colonne = _colonne_esistenti()
-        # Tronca la riga alle colonne che il file dichiara davvero (mai
-        # allungarla: le colonne mancanti sono in coda, e sono le nuove).
-        # [EN] Truncate the row to the columns the file really declares
-        # [EN] (never lengthen it: the missing columns are at the end, and
-        # [EN] they are the new ones).
-        if colonne and colonne < len(row):
-            row = row[:colonne]
     os.makedirs(LOG_DIR, exist_ok=True)
-    # "a" (append) apre il file in modalita' "aggiungi in fondo" invece che
-    # "sovrascrivi tutto" (che sarebbe "w", write): ogni turno aggiunge una
-    # riga senza cancellare la cronologia gia' salvata. newline="" e'
-    # richiesto dal modulo csv su Windows per evitare righe vuote doppie.
-    # [EN] "a" (append) opens the file in "add at the end" mode instead of
-    # [EN] "overwrite everything" (which would be "w", write): each turn
-    # [EN] adds a row without erasing the history already saved. newline=""
-    # [EN] is required by the csv module on Windows to avoid doubled blank
-    # [EN] lines.
-    with open(LOG_FILE, "a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(CSV_HEADER)
-        writer.writerow(row)
+    with _csv_lock():
+        try:
+            write_header = os.path.getsize(LOG_FILE) == 0
+        except OSError:
+            write_header = True
+        if not write_header:
+            colonne = _colonne_esistenti()
+            # Tronca la riga alle colonne che il file dichiara davvero (mai
+            # allungarla: le colonne mancanti sono in coda, e sono le nuove).
+            # [EN] Truncate the row to the columns the file really declares
+            # [EN] (never lengthen it: the missing columns are at the end,
+            # [EN] and they are the new ones).
+            if colonne and colonne < len(row):
+                row = row[:colonne]
+        # "a" (append) apre il file in modalita' "aggiungi in fondo" invece
+        # che "sovrascrivi tutto" (che sarebbe "w", write): ogni turno
+        # aggiunge una riga senza cancellare la cronologia gia' salvata.
+        # newline="" e' richiesto dal modulo csv su Windows per evitare righe
+        # vuote doppie.
+        # [EN] "a" (append) opens the file in "add at the end" mode instead
+        # [EN] of "overwrite everything" (which would be "w", write): each
+        # [EN] turn adds a row without erasing the history already saved.
+        # [EN] newline="" is required by the csv module on Windows to avoid
+        # [EN] doubled blank lines.
+        with open(LOG_FILE, "a", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            if write_header:
+                writer.writerow(CSV_HEADER)
+            writer.writerow(row)
 
 
 def regenerate_dashboard():

@@ -13,7 +13,7 @@ DUE PROBLEMI DISTINTI, DUE RIMEDI DISTINTI
    ricostruisce tutto da zero.
 
 2) Sessioni "a cavallo" dell'installazione: al primo hook Stop,
-   session_cumulative_state.json non aveva ancora uno stato precedente per
+   il file di stato di log_tokens.py non aveva ancora un cumulativo per
    quella sessione, quindi compute_turn_delta() ha calcolato il delta
    partendo da zero e ha inglobato TUTTO il consumo pregresso in una sola
    riga, datata al momento dell'installazione. I totali sono giusti, ma la
@@ -85,7 +85,7 @@ TWO DISTINCT PROBLEMS, TWO DISTINCT REMEDIES
    all. Here everything is rebuilt from scratch.
 
 2) Sessions "straddling" the installation: at the first Stop hook,
-   session_cumulative_state.json did not yet hold a previous state for
+   the log_tokens.py state file did not yet hold a previous state for
    that session, so compute_turn_delta() computed the delta starting
    from zero and lumped ALL the past usage into a single row, dated at
    the moment of the installation. The totals are right, but the

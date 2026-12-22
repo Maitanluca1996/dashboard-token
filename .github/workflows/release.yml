@@ -93,6 +93,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Questo test gira qui e non nel job "test" perche' dipende dalla
+      # piattaforma: blocco dei file e sostituzione atomica funzionano in
+      # modo diverso su Windows, macOS e Linux.
+      # [EN] This test runs here and not in the "test" job because it depends
+      # [EN] on the platform: file locking and atomic replacement work
+      # [EN] differently on Windows, macOS and Linux.
+      - name: Test dell'hook Stop con sessioni parallele
+        run: python packaging/test_log_tokens.py
+
       - name: Installa PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
 
