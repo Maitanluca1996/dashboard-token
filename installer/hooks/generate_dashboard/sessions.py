@@ -162,15 +162,43 @@ def save_cache(cache):
 
 
 def find_transcripts():
-    """Mappa {session_id: percorso del transcript}, con una sola scansione
-    delle cartelle invece di una ricerca per ogni sessione.
+    """Mappa {session_id: percorso del transcript} per tutte le sessioni
+    presenti su questa macchina.
 
-    [EN] Map {session_id: transcript path}, with a single scan of the
-    folders instead of one search per session."""
+    Il nome del file .jsonl E' l'id di sessione, quindi non serve aprirlo per
+    sapere a chi appartiene. Se lo stesso id comparisse in due cartelle di
+    progetto diverse (non dovrebbe, ma non costa nulla difendersi) si tiene
+    il file piu' grande, cioe' quello con piu' cronologia dentro.
+
+    [EN] Map {session_id: transcript path} for all the sessions
+    present on this machine.
+
+    The .jsonl file name IS the session id, so there is no need to
+    open it to know whom it belongs to. If the same id appeared in two
+    different project folders (it should not, but defending against it
+    costs nothing) the larger file is kept, i.e. the one with more
+    history inside.
+    """
     found = {}
-    for path in glob.glob(os.path.join(config.PROJECTS_DIR, "*", "*.jsonl")):
-        found.setdefault(os.path.splitext(os.path.basename(path))[0], path)
-    return found
+    percorsi = glob.glob(os.path.join(config.PROJECTS_DIR, "*", "*.jsonl"))
+    # Oltre all'albero principale, quelli dell'app desktop in "local agent
+    # mode" (vedi config._altre_cartelle_progetti): stessa struttura, solo
+    # in un posto diverso.
+    # [EN] Besides the main tree, those of the desktop app in "local
+    # agent mode" (see config._altre_cartelle_progetti): same
+    # structure, just in a different place.
+    for extra in config.PROJECT_DIRS_EXTRA:
+        percorsi.extend(glob.glob(os.path.join(extra, "*", "*.jsonl")))
+    for path in percorsi:
+        sid = os.path.splitext(os.path.basename(path))[0]
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        prev = found.get(sid)
+        if prev is None or size > prev[1]:
+            found[sid] = (path, size)
+    return {sid: path for sid, (path, _size) in found.items()}
 
 
 def transcript_signature(path):

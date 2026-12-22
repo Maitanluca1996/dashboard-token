@@ -793,12 +793,13 @@ def test_titolo_rinominato_dopo():
     print("Titoli delle sessioni in cache:")
     from generate_dashboard import sessions
     tmp = tempfile.mkdtemp()
-    vecchi = config.PROJECTS_DIR, config.CACHE_FILE
+    vecchi = config.PROJECTS_DIR, config.CACHE_FILE, config.PROJECT_DIRS_EXTRA
     vera = sessions.resolve_session_info
     lette = []
     try:
         config.PROJECTS_DIR = tmp
         config.CACHE_FILE = os.path.join(tmp, "cache.json")
+        config.PROJECT_DIRS_EXTRA = []
         os.makedirs(os.path.join(tmp, "prog"))
         figlia = os.path.join(tmp, "prog", "figlia.jsonl")
         with open(figlia, "w", encoding="utf-8") as f:
@@ -824,9 +825,30 @@ def test_titolo_rinominato_dopo():
         info = sessions.resolve_all_session_info(["figlia"], "madre")
         verifica("transcript cancellato: il titolo in cache si conserva",
                  info["figlia"]["title"] == "#100 - Analisi", info)
+
+        # Un transcript negli alberi dell'app desktop: chi ha gia' in cache
+        # il titolo di ripiego, scritto quando li' non si guardava, deve
+        # ritrovare quello vero.
+        # [EN] A transcript in the desktop app's trees: whoever already has
+        # the fallback title cached, written when nobody looked there, must
+        # get the real one back.
+        extra = os.path.join(tmp, "app", "local_x", ".claude", "projects")
+        os.makedirs(os.path.join(extra, "prog"))
+        with open(os.path.join(extra, "prog", "lontana.jsonl"), "w",
+                  encoding="utf-8") as f:
+            f.write(_entry(type="user", cwd="/a/prog"))
+            f.write(_entry(type="custom-title", customTitle="#100 - Lontana"))
+        info = sessions.resolve_all_session_info(["lontana"], "madre")
+        verifica("senza l'albero extra c'e' solo il titolo di ripiego",
+                 info["lontana"]["title"] == "Sessione lontana", info)
+        config.PROJECT_DIRS_EXTRA = [extra]
+        info = sessions.resolve_all_session_info(["lontana"], "madre")
+        verifica("dichiarando l'albero extra si trova il titolo vero",
+                 info["lontana"]["title"] == "#100 - Lontana", info)
     finally:
         sessions.resolve_session_info = vera
-        config.PROJECTS_DIR, config.CACHE_FILE = vecchi
+        (config.PROJECTS_DIR, config.CACHE_FILE,
+         config.PROJECT_DIRS_EXTRA) = vecchi
         shutil.rmtree(tmp, ignore_errors=True)
 
 

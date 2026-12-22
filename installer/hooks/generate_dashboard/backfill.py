@@ -154,6 +154,11 @@ from datetime import datetime, timezone
 from . import config
 from . import i18n
 from . import timeutils
+# La scansione dei transcript sta in sessions.py ed e' UNA sola per entrambi:
+# con due copie, una sessione poteva avere i consumi ma non il titolo.
+# [EN] The transcript scan lives in sessions.py and is ONE for both: with
+# two copies, a session could have its usage but not its title.
+from .sessions import find_transcripts
 
 # Etichetta usata nella colonna "account" per i turni ricostruiti di cui non
 # possiamo sapere l'account (vedi docstring). Volutamente diversa da
@@ -283,46 +288,6 @@ def find_subagents(main_path):
     """
     return sorted(glob.glob(os.path.join(
         os.path.splitext(main_path)[0], "subagents", "*.jsonl")))
-
-
-def find_transcripts():
-    """Mappa {session_id: percorso del transcript} per tutte le sessioni
-    presenti su questa macchina.
-
-    Il nome del file .jsonl E' l'id di sessione, quindi non serve aprirlo per
-    sapere a chi appartiene. Se lo stesso id comparisse in due cartelle di
-    progetto diverse (non dovrebbe, ma non costa nulla difendersi) si tiene
-    il file piu' grande, cioe' quello con piu' cronologia dentro.
-
-    [EN] Map {session_id: transcript path} for all the sessions
-    present on this machine.
-
-    The .jsonl file name IS the session id, so there is no need to
-    open it to know whom it belongs to. If the same id appeared in two
-    different project folders (it should not, but defending against it
-    costs nothing) the larger file is kept, i.e. the one with more
-    history inside.
-    """
-    found = {}
-    percorsi = glob.glob(os.path.join(config.PROJECTS_DIR, "*", "*.jsonl"))
-    # Oltre all'albero principale, quelli dell'app desktop in "local agent
-    # mode" (vedi config._altre_cartelle_progetti): stessa struttura, solo
-    # in un posto diverso.
-    # [EN] Besides the main tree, those of the desktop app in "local
-    # agent mode" (see config._altre_cartelle_progetti): same
-    # structure, just in a different place.
-    for extra in config.PROJECT_DIRS_EXTRA:
-        percorsi.extend(glob.glob(os.path.join(extra, "*", "*.jsonl")))
-    for path in percorsi:
-        sid = os.path.splitext(os.path.basename(path))[0]
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            continue
-        prev = found.get(sid)
-        if prev is None or size > prev[1]:
-            found[sid] = (path, size)
-    return {sid: path for sid, (path, _size) in found.items()}
 
 
 # ---------------------------------------------------------- formattazione --
